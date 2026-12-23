@@ -54,3 +54,25 @@ Beyond upstream `master`: Explicit VR Big Endian byte order for binary value fie
 `DicomDict#privateBlock()` and `findPrivateBlock()` for PS3.5 §7.8.1 reservation, and a
 `SecondaryCapture` derivation. Verified on the global: `data.DicomMessage`, `data.registerTag`,
 `data.findPrivateBlock`, `derivations.SecondaryCapture`.
+
+## In SlicerAlbula (since 2026-10-28)
+
+Albula uses this build and no other dcmjs: the page and the workers load `dcmjs.min.js` (`dcmjsUrl` in
+`logic/dcmjs-version.ts`; the rebuild copies this folder's `dcmjs*.js` and `License.txt` to `webgpu/vendor/dcmjs/`),
+and the Deno side (the server, the copy converter, the tests) imports `dcmjs.es.js` through `logic/dcmjs.ts`. The
+sha256 of both files is pinned in `logic/dcmjs-version.ts`, and `desktop/duckn-copy-code.test.ts` fails if either file
+changes without the pin, or if anything imports dcmjs from npm or a CDN. Albula never loads dcmjs from a CDN, so the
+CDN entries above are not on its path (`logic/readers/dicom-series.ts` reaches dcmjs only through `logic/dicom-io.ts`).
+
+Before this, Albula held dcmjs 0.41.0 (vendored 2026-09-28, the npm package's `build/dcmjs.js`, MIT, `License.txt`).
+What moving to this build was checked against, 2026-10-28 (workspace `docs/WORKING-STATE.md`, that evening):
+
+- every public file under the workspace's `Contents/data/dicom` (2,296 files, 2,263 DICOM) read with both: the same
+  naturalized header for all but 71, no file readable by one and not the other;
+- the 71: GE's private creator (7FD1,0010) "GEIIS" in the TCGA-UCEC CT files is named `RETIRED_VariablePixelData`, and
+  written back by `denaturalizeDataset` as (7F00,0010), an attribute that was not in the file (0.41.0 names it
+  `7FD10010` and leaves it out of a written object);
+- the September problem with a sequence sent as UN (one public CT slice read with a value of 909 MB) is gone;
+- the writer on a large header (the public Philips fMRI, 9.9 MB of header) 11.8 s against 1.25 s; Albula's own writers:
+  the label-map segmentation (512 x 512 x 500, 104 segments) 1.0 s against 0.7 s, the diffusion Enhanced MR object
+  (Stanford HARDI, 12,160 frames) 4.4 s against 1.1 s.

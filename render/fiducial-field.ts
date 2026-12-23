@@ -6,6 +6,22 @@
 
 import type { Field } from "./fields.ts";
 import type { Vec3 } from "./mat4.ts";
+import { tuned } from "./scene-scale.ts";
+
+/**
+ * THE MARGIN AROUND SCREEN-SPACE GLYPHS' CENTERS in their bounds (a handle's size in the world depends on the camera, so
+ * the bounds take the centers and a generous margin): 0.15 of their spread, at least 40 mm on a clinical grid. The
+ * bounds join the scene's ray-entry box and the 3D fit, so a fixed 40 mm put a nanometer volume in a box a hundred
+ * thousand times its size and the march never reached it. The floor is kept exactly on grids of 0.25 to 5 mm and is 8 to
+ * 160 voxels outside them (scene-scale.ts; Ron, 2026-10-20: "from astrophysics to electron microscope"); with no voxel
+ * known it is 40 as before.
+ */
+export function screenPad(diag: number, voxel: number | undefined): number {
+  return Math.max(tuned(40, voxel, 40 / 5, 40 / 0.25), diag * 0.15);
+}
+/** A glyph field's march step: 1 mm on a clinical grid, kept on grids of 0.25 to 5 mm and that many voxels (0.2 to 4)
+ *  outside them, so a parsec's markups do not hold the whole scene to steps of a millimeter. */
+export function glyphStep(voxel: number | undefined): number { return tuned(1, voxel, 0.2, 4); }
 
 const MAX = 64; // spheres per field; fixed at WGSL-generation time (uniform array size)
 
@@ -24,6 +40,13 @@ export interface FiducialOpts {
   screenSpace?: boolean;
   /** GHOST compositing: the handle dims what's in front of it so it shines through. */
   ghost?: boolean;
+  /** A FLAT RING instead of a shaded ball (Ron, 2026-09-25, a point on the pancreas "barely visible. Make it a tiny black
+   *  ring"): the sphere's color as a band, a thin white rim outside it so it reads on dark slices and dark tissue, and a
+   *  clear center so what the point marks stays visible. */
+  ring?: boolean;
+  /** The finest voxel of the data shown (scene units; scene-scale.ts), which sizes the bounds' margin and the march
+   *  step. Also setVoxel. Without one, the clinical mm. */
+  voxel?: number;
 }
 
 export class FiducialField implements Field {
@@ -36,6 +59,7 @@ export class FiducialField implements Field {
   private active = -1;                  // hovered/active sphere index (ghost mode: it goes full opacity)
   readonly clippable: boolean;
   readonly ghost: boolean;
+  readonly ring: boolean;
   readonly providesSkip: boolean;      // off in screen-space mode (radius varies with the camera)
   private screen: boolean;
   private sh: number;
@@ -43,8 +67,10 @@ export class FiducialField implements Field {
   private kd: number;
   private ks: number;
   private light: Vec3;
+  private dataVoxel: number | undefined;
 
   constructor(spheres: Sphere[] = [], opts: FiducialOpts = {}) {
+    this.setVoxel(opts.voxel);
     this.setSpheres(spheres);
     this.sh = opts.shininess ?? 80;
     this.ka = opts.kAmbient ?? 0.2;
@@ -53,6 +79,7 @@ export class FiducialField implements Field {
     this.light = opts.lightColor ?? [1, 1, 1];
     this.clippable = opts.clippable ?? true;
     this.ghost = opts.ghost ?? false;
+    this.ring = opts.ring ?? false;
     this.screen = opts.screenSpace ?? false;
     this.providesSkip = true;   // both modes provide a skip (screen-space uses the camera)
   }
@@ -71,6 +98,8 @@ export class FiducialField implements Field {
   }
 
   get count(): number { return this.n; }
+  /** The data's voxel changed (a volume loaded or hidden); takes effect at the next build or syncUniforms. */
+  setVoxel(v: number | undefined) { this.dataVoxel = v !== undefined && Number.isFinite(v) && v > 0 ? v : undefined; }
 
   /** Hovered/active sphere (ghost mode only): it renders at full opacity while the others stay
    *  half-visible (partially hidden inside the volume). Pass null/-1 to clear. */
@@ -78,8 +107,9 @@ export class FiducialField implements Field {
   get activeIndex(): number { return this.active; }
 
   uniformFloats(): number { return 12 + MAX * 4 * 2; } // params(4)+params2(4)+light(4) + spheres + colors
-  sampleStep(): number { return 1.0; }
+  sampleStep(): number { return glyphStep(this.dataVoxel); }
 
+  /** A field with no points has no place in the scene's bounds (`count` above says how many). */
   aabb(): [Vec3, Vec3] {
     if (this.n === 0) return [[-1, -1, -1], [1, 1, 1]];
     const lo: Vec3 = [Infinity, Infinity, Infinity], hi: Vec3 = [-Infinity, -Infinity, -Infinity];
@@ -94,7 +124,7 @@ export class FiducialField implements Field {
     }
     if (this.screen) {
       const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
-      const m = Math.max(40, diag * 0.15);
+      const m = screenPad(diag, this.dataVoxel);
       for (let a = 0; a < 3; a++) { lo[a] -= m; hi[a] += m; }
     }
     return [lo, hi];
@@ -176,6 +206,16 @@ fn sample_field_fid${s}(wp : vec3<f32>, rd : vec3<f32>) -> vec4<f32> {
   }
   if (!found || best_depth <= 0.0) { return vec4<f32>(0.0); }
 
+  ${this.ring ? `
+  // RING: how close this RAY passes to the center, as a share of the radius -- the same for every sample along the ray,
+  // so the ring is flat on screen. Clear center, the markup's color as the band, a white rim outside.
+  ${this.screen ? `let rr = u_material.fid${s}_spheres[best_k].w * length(u_cam.eye.xyz - best_center) / max(u_cam.size.z, 1.0);` : `let rr = u_material.fid${s}_spheres[best_k].w;`}
+  let q = length(cross(best_center - wp_r, normalize(rd))) / max(rr, 1e-6);
+  if (q < 0.55) { return vec4<f32>(0.0); }
+  let ringRgb = select(vec3<f32>(1.0), best_color.rgb, q < 0.8);
+  ${this.ghost ? `let ringGhost = select(0.5, 1.0, best_k == i32(u_material.fid${s}_params2.w));` : `let ringGhost = 1.0;`}
+  let ringA = clamp(best_color.a, 0.0, 1.0) * ringGhost;
+  return vec4<f32>(srgb2physical(ringRgb) * ringA, ringA);` : ""}
   let to_wp = wp_r - best_center;
   var n_hat = to_wp / max(length(to_wp), 1e-6);
   if (dot(n_hat, -rd) < 0.0) { n_hat = -n_hat; }

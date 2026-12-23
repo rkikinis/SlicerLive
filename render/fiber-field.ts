@@ -36,8 +36,10 @@ const MAX_GRID_CELLS = 1 << 23;
 
 export type RGBA = [number, number, number, number];
 
-/** One streamline: flat xyz triples (RAS mm) and a bundle id in [1, 255] selecting its palette colour. */
-export interface Strand { points: ArrayLike<number>; bundle?: number }
+/** One streamline: flat xyz triples (RAS mm) and a bundle id in [1, 255] selecting its palette colour.
+ *  `pointBundles`, when given, colours each piece separately: the piece ending at point i takes pointBundles[i]
+ *  (orientation colouring, as SlicerDMRI's "colour by orientation"); absent, the whole strand takes `bundle`. */
+export interface Strand { points: ArrayLike<number>; bundle?: number; pointBundles?: ArrayLike<number> }
 
 export interface FiberFieldOpts {
   /** Tube radius (mm). Default 0.2, as SlicerWGPU's add_fiber_strands. */
@@ -179,7 +181,8 @@ export class FiberField implements Field {
         if (Math.hypot(bx - ax, by - ay, bz - az) < 1e-6) continue;   // repeated point
         const o = n * 8;
         seg[o] = ax; seg[o + 1] = ay; seg[o + 2] = az;
-        seg[o + 4] = bx; seg[o + 5] = by; seg[o + 6] = bz; seg[o + 7] = bundle;
+        seg[o + 4] = bx; seg[o + 5] = by; seg[o + 6] = bz;
+        seg[o + 7] = s.pointBundles ? Math.min(PAL - 1, Math.max(1, Math.round(s.pointBundles[i]))) : bundle;
         grow(ax, ay, az); grow(bx, by, bz);
         ax = bx; ay = by; az = bz; n++;
       }
@@ -347,7 +350,7 @@ fn skip_fib${s}(wp : vec3<f32>) -> f32 {
     let edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(f.z, 1.0 - f.z));
     d = (k - 1.0 + edge) * cell;
   }
-  return max(d - ${LOOKBACK.toFixed(1)} * max(u_material.scene.x, 1e-3), 0.0);
+  return max(d - ${LOOKBACK.toFixed(1)} * scene_step(), 0.0);
 }`;
   }
 
@@ -414,7 +417,7 @@ fn fib_density${s}(p : vec3<f32>) -> f32 {
 fn fib_ao${s}(q : vec3<f32>, n : vec3<f32>, r : f32) -> f32 {
   let strength = u_material.fib${s}_params.y;
   if (strength <= 0.0) { return 1.0; }
-  let R = max(u_material.fib${s}_params.z, 1e-3);
+  let R = max(u_material.fib${s}_params.z, 1e-3 * u_material.fib${s}_lo.w);   // a zero guard: a thousandth of a grid cell, not of a mm
   let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.9);
   let t = normalize(cross(up, n));
   let b = cross(n, t);
@@ -441,7 +444,8 @@ fn sample_field_fib${s}(wp_world : vec3<f32>, rd : vec3<f32>, seg : f32) -> vec4
   let lo = u_material.fib${s}_lo.xyz; let cell = u_material.fib${s}_lo.w;
   let hi = u_material.fib${s}_hi.xyz; let r = u_material.fib${s}_hi.w;
   let dims = vec3<i32>(u_material.fib${s}_dims.xyz);
-  let len = min(seg, ${LOOKBACK.toFixed(1)} * max(u_material.scene.x, 1e-3));
+  // scene_step: the march step with a zero guard relative to the scene, not 1e-3 mm (scene-scale.ts).
+  let len = min(seg, ${LOOKBACK.toFixed(1)} * scene_step());
   if (!(len > 0.0)) { return vec4<f32>(0.0); }
   // The interval runs from q0 (t = 0, excluded) to wp (t = len, included), clipped to the grid.
   let q0 = wp - rd * len;

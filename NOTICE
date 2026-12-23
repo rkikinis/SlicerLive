@@ -1,0 +1,18 @@
+SlicerLive as Albula builds on it (the working line of SlicerAlbula)
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Albula is research software. It has not been reviewed, cleared or approved
+by the U.S. Food and Drug Administration or any other regulatory body, and
+it is not intended for clinical use. Whoever uses it is responsible for
+complying with the laws and regulations that apply where they use it.
+
+This notice explains; it does not change the license. As the Apache License
+says (section 4(d)), the contents of this NOTICE file are for informational
+purposes only and do not modify the License; the License's own disclaimer of
+warranty and limitation of liability are in its sections 7 and 8.
+
+Albula is built on SlicerLive (Steve Pieper), 3D Slicer and haversack
+(Michael Halle). Icons designed by Wendy Plesniak in collaboration with the
+3D Slicer developer team; their style is based on and incorporates some of
+Google's Material Symbols (Apache License Version 2.0). Third-party files
+carry their own notices beside them.

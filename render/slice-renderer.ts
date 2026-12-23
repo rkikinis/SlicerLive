@@ -25,13 +25,29 @@ struct U {
                          //      outline width in SCREEN PIXELS (see setOutlineWidth)
   vvec : vec4<f32>,      // RAS vector spanning the view height (isotropic mm)
   params : vec4<f32>,    // win, lev, fillOpacity, outlineOpacity
-  size : vec4<f32>,      // sizeX, sizeY, labelOverlayMode, bgLutMode (0 gray, 1 LUT row 0)
+  size : vec4<f32>,      // sizeX, sizeY, label LAYERS of overlay A (0 = the rgba overlay; Steve, 2026-10), bgLutMode (0 gray, 1 LUT row 0, 2 see setLut)
   // ── Slicer slice-composite layers (vtkMRMLSliceCompositeNode): a FOREGROUND volume blended over the
   //    background with its own geometry, W/L and LUT, and a LABEL volume coloured through a colour table.
   p2tFg : mat4x4<f32>,   // RAS -> foreground texture[0,1]
   fgParams : vec4<f32>,  // win, lev, opacity (0 = no foreground), compositing (0 alpha,1 reverse alpha,2 add,3 subtract)
   p2tLabel : mat4x4<f32>,// RAS -> label texture[0,1]
   labelParams : vec4<f32>, // opacity (0 = no label layer), lutEntries, fgLutMode (0 gray, 1 LUT row 1), _
+  // ── A SECOND segmentation overlay, so two networks' results can be read against each other in one
+  //    slice instead of by toggling between them. Each slot carries its OWN RAS->texture matrix: a
+  //    specialized network (ts:abdominal_muscles) segments only part of the study, so its labelmap
+  //    shares neither the dims nor the origin of the background volume, and addressing it through
+  //    the background's matrix would draw it in the wrong place.
+  p2tSegA : mat4x4<f32>,   // RAS -> overlay A texture[0,1]
+  p2tSegB : mat4x4<f32>,   // RAS -> overlay B texture[0,1]
+  segParams : vec4<f32>,   // modeB (0 = no second overlay), fillB, outlineB, transparentOutside
+  // ── MORE THAN TWO SEGMENTATIONS. The pass is drawn again per further pair, over the frame already
+  //    drawn, in overlay-only mode: no background, no foreground, no label layer, just the two
+  //    overlays as premultiplied color + alpha for the blend. mode.x = 1 selects it.
+  mode : vec4<f32>,        // overlayOnly, _, _, _
+  // ── Steve's letterbox color and thick slab (his main, 2026-11-02). On his line they sit at u[76..87]; here they are MOVED
+  //    after Albula's slots, to bgColor u[116..119], slab u[120..123], nrm u[124..127] (merge of 2026-11-10), because his
+  //    76..87 are Albula's overlay A matrix. A later merge of his slice renderer lands here WITHOUT a conflict marker:
+  //    render/test/slice-merge-slots.gpu.test.ts fails if his setters write over the overlays again.
   bgColor : vec4<f32>,     // rgb shown OUTSIDE the volume (the letterbox), a unused. Default black.
   slab : vec4<f32>,        // thicknessMm, mode (0 single, 1 max, 2 mean, 3 min), steps, fgMode
   nrm : vec4<f32>,         // plane normal in RAS (unit), for marching through the slab
@@ -51,6 +67,8 @@ struct U {
 @group(0) @binding(8) var t_lut : texture_2d<f32>;      // 256x2 colour LUTs: row 0 background, row 1 foreground (sampled over the W/L ramp)
 @group(0) @binding(9) var t_labelVol : texture_3d<f32>; // label volume (integer values stored as float)
 @group(0) @binding(10) var t_labelLut : texture_2d<f32>;// Nx1 colour table indexed by label value
+@group(0) @binding(11) var t_labelsB : texture_3d<u32>;  // second segmentation's labelmap
+@group(0) @binding(12) var t_paletteB : texture_2d<f32>; // and its own 256x2 palette
 
 struct V { @builtin(position) position : vec4<f32> };
 @vertex
@@ -83,10 +101,109 @@ fn ov_layer(t : vec3<f32>, layer : i32) -> vec4<f32> {
   if (layer > 0) { return vec4<f32>(0.0); }
   return textureSampleLevel(t_overlay, s_nn, t, 0.0);
 }
-fn ov_at(ras : vec3<f32>, layer : i32) -> vec4<f32> {   // overlay at a RAS point (0 outside the volume)
-  let t = (u.p2t * vec4<f32>(ras, 1.0)).xyz;
+/** Overlay A at a RAS point, one layer: label mode reads its own labelmap through its own matrix (p2tSegA: a
+ *  segmentation on another grid than the background), the pre-colored rgba volume through the background's. 0 outside. */
+fn ovA_at(ras : vec3<f32>, layer : i32) -> vec4<f32> {
+  var t = (u.p2t * vec4<f32>(ras, 1.0)).xyz;
+  if (u.size.z > 0.5) { t = (u.p2tSegA * vec4<f32>(ras, 1.0)).xyz; }
   if (any(t < vec3<f32>(0.0)) || any(t > vec3<f32>(1.0))) { return vec4<f32>(0.0); }
   return ov_layer(t, layer);
+}
+/** Overlay B: label mode only, one layer -- the rgba form was never more than one binding. */
+fn ovB_at(ras : vec3<f32>) -> vec4<f32> {
+  if (u.segParams.x < 0.5) { return vec4<f32>(0.0); }
+  let t = (u.p2tSegB * vec4<f32>(ras, 1.0)).xyz;
+  if (any(t < vec3<f32>(0.0)) || any(t > vec3<f32>(1.0))) { return vec4<f32>(0.0); }
+  let d = vec3<f32>(textureDimensions(t_labelsB));
+  let vi = vec3<i32>(clamp(floor(t * d), vec3<f32>(0.0), d - vec3<f32>(1.0)));
+  let lab = i32(textureLoad(t_labelsB, vi, 0).r);
+  if (lab == 0) { return vec4<f32>(0.0); }
+  return textureLoad(t_paletteB, vec2<i32>(lab, 1), 0);
+}
+/** THE SEGMENTATION OVERLAYS AT ONE POINT, as premultiplied color and alpha: the fill, then the contours over it.
+ *  Steve's per-layer compositing (an overlap more opaque, in the blend of its colors; each layer's own contour by exact
+ *  comparison on eight neighbors, uvec.w pixels wide), over Albula's two overlays (A, any number of layers, on its own
+ *  grid; B, one layer, on its own grid with its own opacities). One function for the main pass and the overlay-only pass,
+ *  so the two draw the same thing. */
+fn seg_over(ras : vec3<f32>) -> vec4<f32> {
+  // Slicer-style 2D segmentation: a semi-transparent per-voxel FILL plus a brighter boundary
+  // OUTLINE, with independent opacities (params.z = fill, params.w = outline). The outline is
+  // screen-space (constant pixel width under zoom), drawn in the segment's own colour along its
+  // inner edge — at both label↔label and label↔background boundaries.
+  //
+  // Each label layer composites over the one below, so a voxel claimed by two segments comes out
+  // MORE OPAQUE than either alone (1-(1-a1)(1-a2)) and in the blend of their colours — which is
+  // how an overlap reads as an overlap rather than as whichever segment was decoded last. Each
+  // layer is also edge-tested on its OWN labels, so every segment keeps its own contour through
+  // the region it shares; the contours blend only where they coincide.
+  let nL = max(i32(u.size.z), 1);
+  let w = max(u.uvec.w, 1.0);
+  let du = u.uvec.xyz / u.size.x * w;     // w px right, in RAS
+  let dv = u.vvec.xyz / u.size.y * w;     // w px up
+  let dd = 0.70710678;                    // diagonals at the same distance
+  var fillC = vec3<f32>(0.0); var fillA = 0.0;   // premultiplied
+  var edgeC = vec3<f32>(0.0); var edgeA = 0.0;
+  for (var l = 0; l < nL; l = l + 1) {
+    let ov = ovA_at(ras, l);
+    if (ov.a <= 0.0) { continue; }                 // segment hidden, or no label in this layer
+    // The display alpha is folded in PER LAYER, before compositing — that is what makes an
+    // overlap more opaque: one layer gives exactly a, two give 1-(1-a)^2.
+    let fa = clamp(ov.a * u.params.z, 0.0, 1.0);
+    fillC = ov.rgb * fa + fillC * (1.0 - fa);
+    fillA = fa + fillA * (1.0 - fa);
+    if (u.params.w <= 0.0) { continue; }
+    // The contour is the band of voxels within w SCREEN pixels of a boundary, so it keeps the
+    // same visual weight at every zoom. Eight neighbours, not four: at four, a boundary running
+    // diagonally is only sampled across its corners and the line thins and breaks up as w grows.
+    // A neighbour is a DIFFERENT segment iff its overlay texel differs at all. The overlay is
+    // sampled NEAREST from a crisp per-voxel bake, so every texel is an exact palette entry and
+    // an exact comparison is the label test: two touching segments whose colours happen to be
+    // close still get a boundary, where a distance threshold used to merge them into one blob.
+    // A hidden segment (palette alpha 0) differs from a visible neighbour, so the visible one
+    // keeps its contour there; and its own voxels have ov.a = 0, so it draws nothing itself.
+    let n0 = ovA_at(ras + du, l); let n1 = ovA_at(ras - du, l);
+    let n2 = ovA_at(ras + dv, l); let n3 = ovA_at(ras - dv, l);
+    let n4 = ovA_at(ras + (du + dv) * dd, l); let n5 = ovA_at(ras + (du - dv) * dd, l);
+    let n6 = ovA_at(ras - (du + dv) * dd, l); let n7 = ovA_at(ras - (du - dv) * dd, l);
+    if (any(n0 != ov) || any(n1 != ov) || any(n2 != ov) || any(n3 != ov) ||
+        any(n4 != ov) || any(n5 != ov) || any(n6 != ov) || any(n7 != ov)) {
+      let ea = clamp(ov.a * u.params.w, 0.0, 1.0);
+      edgeC = ov.rgb * ea + edgeC * (1.0 - ea);
+      edgeA = ea + edgeA * (1.0 - ea);
+    }
+  }
+  // A, COMPLETE (its fills, then its contours), before B: Scene's order puts B over all of A, as before the merge (the
+  // critic, qa/2026-10-26-steve-merge-overlay.md, finding 4: composited together, A's contour landed on B's fill).
+  let aRGB = edgeC + fillC * (1.0 - edgeA);
+  let aA = edgeA + fillA * (1.0 - edgeA);
+  fillC = vec3<f32>(0.0); fillA = 0.0; edgeC = vec3<f32>(0.0); edgeA = 0.0;
+  // OVERLAY B (Albula, 2026-09-11: a second segmentation of the study on its own grid, read against the first), with its
+  // own fill and outline opacities (segParams.y / .z), composited the same way, then over A.
+  if (u.segParams.x > 0.5) {
+    let ov = ovB_at(ras);
+    if (ov.a > 0.0) {
+      let fa = clamp(ov.a * u.segParams.y, 0.0, 1.0);
+      fillC = ov.rgb * fa + fillC * (1.0 - fa);
+      fillA = fa + fillA * (1.0 - fa);
+      if (u.segParams.z > 0.0) {
+        let n0 = ovB_at(ras + du); let n1 = ovB_at(ras - du);
+        let n2 = ovB_at(ras + dv); let n3 = ovB_at(ras - dv);
+        let n4 = ovB_at(ras + (du + dv) * dd); let n5 = ovB_at(ras + (du - dv) * dd);
+        let n6 = ovB_at(ras - (du + dv) * dd); let n7 = ovB_at(ras - (du - dv) * dd);
+        if (any(n0 != ov) || any(n1 != ov) || any(n2 != ov) || any(n3 != ov) ||
+            any(n4 != ov) || any(n5 != ov) || any(n6 != ov) || any(n7 != ov)) {
+          let ea = clamp(ov.a * u.segParams.z, 0.0, 1.0);
+          edgeC = ov.rgb * ea + edgeC * (1.0 - ea);
+          edgeA = ea + edgeA * (1.0 - ea);
+        }
+      }
+    }
+  }
+  // Within each: fill first, then the contours over it (the contour of a segment reads over its own fill and over anything
+  // it overlaps). Then B over A.
+  let bRGB = edgeC + fillC * (1.0 - edgeA);
+  let bA = edgeA + fillA * (1.0 - edgeA);
+  return vec4<f32>(bRGB + aRGB * (1.0 - bA), bA + aA * (1.0 - bA));
 }
 // Composite the background volume through a SLAB of slab.x millimetres centred on the plane.
 //
@@ -134,17 +251,31 @@ fn fs_main(v : V) -> @location(0) vec4<f32> {
   let ras = u.origin.xyz + u.uvec.xyz * (uv.x - 0.5) + u.vvec.xyz * (0.5 - uv.y);
   let t4 = u.p2t * vec4<f32>(ras, 1.0);
   let tex = t4.xyz;
-  // Outside the volume. Not always black: standalone PET is read as inverted grey on WHITE, so a
-  // black letterbox would invert the figure/ground around the image and bury the annotations.
-  // With a slab we must ask the SLAB whether anything was hit — an oblique MIP has plenty of rays
-  // whose centre sample misses the volume while the slab still crosses it.
+  // OUTSIDE THE VOLUME. A 2D view wants opaque -- it is the view's own background, black unless setBackground chose
+  // another color (Steve: standalone PET is read as inverted gray on WHITE). The texture for the 3D slice quad wants
+  // alpha 0, so the quad's empty corners can be discarded instead of standing in front of the volume as a rectangle.
+  // segParams.w picks which.
+  if (u.mode.x > 0.5) {
+    // OVERLAY-ONLY: the two overlays as premultiplied color and alpha, B over A, to be blended
+    // over the frame that is already there. Outside the volume nothing is drawn.
+    if (any(tex < vec3<f32>(0.0)) || any(tex > vec3<f32>(1.0))) { return vec4<f32>(0.0); }
+    let so = seg_over(ras);
+    return vec4<f32>(srgb2physical(so.rgb), so.a);
+  }
+  // With a slab we must ask the SLAB whether anything was hit -- an oblique MIP has plenty of rays
+  // whose centre sample misses the volume while the slab still crosses it (Steve).
   let slab = sample_slab(ras);
-  if (!slab.hit) { return vec4<f32>(srgb2physical(u.bgColor.rgb), 1.0); }
+  // Premultiplied: where the 3D quad's corners are transparent (segParams.w = 1) the color is 0 too, so no letterbox
+  // color can bleed into the quad's edge when the texture is filtered (the critic, 2026-11-10, finding 9).
+  if (!slab.hit) { let oa = 1.0 - u.segParams.w; return vec4<f32>(srgb2physical(u.bgColor.rgb) * oa, oa); }
   let val = slab.value;
   let win = max(u.params.x, 1e-6);
   let g = clamp((val - (u.params.y - win * 0.5)) / win, 0.0, 1.0);
   var col = vec3<f32>(g);
-  if (u.size.w > 0.5) { col = textureLoad(t_lut, vec2<i32>(i32(g * 255.0), 0), 0).rgb; }
+  // A COLOR BACKGROUND (setBackgroundRGB): its red, green and blue as they are, from the plane itself (one sample, not
+  // through the slab: a mean or maximum of colors is not a color).
+  if (u.size.w > 1.5) { col = textureSampleLevel(t_scalar, s_lin, tex, 0.0).rgb; }
+  else if (u.size.w > 0.5) { col = textureLoad(t_lut, vec2<i32>(i32(g * 255.0), 0), 0).rgb; }
   // ── foreground layer (Slicer's vtkImageBlend semantics per compositing mode) ──
   if (u.fgParams.z > 0.0) {
     // The foreground is composited through the SAME slab as the background, with its own mode:
@@ -164,7 +295,12 @@ fn fs_main(v : V) -> @location(0) vec4<f32> {
       // the same thing as colormap opacity control points). Every existing colour table has
       // alpha 255 throughout, so this is a no-op for them.
       var fa = 1.0;
-      if (u.labelParams.z > 0.5) {
+      if (u.labelParams.z > 1.5) {
+        // A COLOR FOREGROUND (setForegroundRGB): its red, green and blue as they are, from the plane itself (one
+        // sample, not through the slab: a mean or maximum of colors is not a color).
+        let tf = (u.p2tFg * vec4<f32>(ras, 1.0)).xyz;
+        fcol = textureSampleLevel(t_fg, s_lin, tf, 0.0).rgb;
+      } else if (u.labelParams.z > 0.5) {
         let ftex = textureLoad(t_lut, vec2<i32>(i32(fg * 255.0), 1), 0);
         fcol = ftex.rgb;
         fa = ftex.a;
@@ -189,56 +325,8 @@ fn fs_main(v : V) -> @location(0) vec4<f32> {
       }
     }
   }
-  // Slicer-style 2D segmentation: a semi-transparent per-voxel FILL plus a brighter boundary
-  // OUTLINE, with independent opacities (params.z = fill, params.w = outline). The outline is
-  // screen-space (constant pixel width under zoom), drawn in the segment's own colour along its
-  // inner edge — at both label↔label and label↔background boundaries.
-  //
-  // Each label layer composites over the one below, so a voxel claimed by two segments comes out
-  // MORE OPAQUE than either alone (1-(1-a1)(1-a2)) and in the blend of their colours — which is
-  // how an overlap reads as an overlap rather than as whichever segment was decoded last. Each
-  // layer is also edge-tested on its OWN labels, so every segment keeps its own contour through
-  // the region it shares; the contours blend only where they coincide.
-  let nL = max(i32(u.size.z), 1);
-  let w = max(u.uvec.w, 1.0);
-  let du = u.uvec.xyz / u.size.x * w;     // w px right, in RAS
-  let dv = u.vvec.xyz / u.size.y * w;     // w px up
-  let dd = 0.70710678;                    // diagonals at the same distance
-  var fillC = vec3<f32>(0.0); var fillA = 0.0;   // premultiplied
-  var edgeC = vec3<f32>(0.0); var edgeA = 0.0;
-  for (var l = 0; l < nL; l = l + 1) {
-    let ov = ov_layer(tex, l);
-    if (ov.a <= 0.0) { continue; }                 // segment hidden, or no label in this layer
-    // The display alpha is folded in PER LAYER, before compositing — that is what makes an
-    // overlap more opaque: one layer gives exactly a, two give 1-(1-a)^2.
-    let fa = clamp(ov.a * u.params.z, 0.0, 1.0);
-    fillC = ov.rgb * fa + fillC * (1.0 - fa);
-    fillA = fa + fillA * (1.0 - fa);
-    if (u.params.w <= 0.0) { continue; }
-    // The contour is the band of voxels within w SCREEN pixels of a boundary, so it keeps the
-    // same visual weight at every zoom. Eight neighbours, not four: at four, a boundary running
-    // diagonally is only sampled across its corners and the line thins and breaks up as w grows.
-    // A neighbour is a DIFFERENT segment iff its overlay texel differs at all. The overlay is
-    // sampled NEAREST from a crisp per-voxel bake, so every texel is an exact palette entry and
-    // an exact comparison is the label test: two touching segments whose colours happen to be
-    // close still get a boundary, where a distance threshold used to merge them into one blob.
-    // A hidden segment (palette alpha 0) differs from a visible neighbour, so the visible one
-    // keeps its contour there; and its own voxels have ov.a = 0, so it draws nothing itself.
-    let n0 = ov_at(ras + du, l); let n1 = ov_at(ras - du, l);
-    let n2 = ov_at(ras + dv, l); let n3 = ov_at(ras - dv, l);
-    let n4 = ov_at(ras + (du + dv) * dd, l); let n5 = ov_at(ras + (du - dv) * dd, l);
-    let n6 = ov_at(ras - (du + dv) * dd, l); let n7 = ov_at(ras - (du - dv) * dd, l);
-    if (any(n0 != ov) || any(n1 != ov) || any(n2 != ov) || any(n3 != ov) ||
-        any(n4 != ov) || any(n5 != ov) || any(n6 != ov) || any(n7 != ov)) {
-      let ea = clamp(ov.a * u.params.w, 0.0, 1.0);
-      edgeC = ov.rgb * ea + edgeC * (1.0 - ea);
-      edgeA = ea + edgeA * (1.0 - ea);
-    }
-  }
-  // Fill first, then the contours over it (the contour of a segment reads over its own fill and
-  // over anything it overlaps).
-  if (fillA > 0.0) { col = mix(col, fillC / fillA, fillA); }
-  if (edgeA > 0.0) { col = mix(col, edgeC / edgeA, edgeA); }
+  let so = seg_over(ras);
+  col = col * (1.0 - so.a) + so.rgb;
   return vec4<f32>(srgb2physical(col), 1.0);
 }
 `;
@@ -307,13 +395,21 @@ export function slicerDefaultOffset01(
 }
 
 export class SliceRenderer {
+  /** The card's own time for each picture, when the app measures it (gpu-scope.ts PassClock): the frame pass and every
+   *  further overlay pass write their timestamps through it. */
+  clock: { writes(): { timestampWrites?: GPURenderPassTimestampWrites } } | null = null;
   private dev: GPUDevice;
   private format: GPUTextureFormat;
   private pipeline: GPURenderPipeline;
+  private overlayPipeline: GPURenderPipeline;
+  private overlayBind?: GPUBindGroup;
   private sampler: GPUSampler;
   private nnSampler: GPUSampler;
   private ubuf: GPUBuffer;
-  private u = new Float32Array(88);  // p2t(16) origin(4) uvec(4) vvec(4) params(4) size(4) | p2tFg(16) fgParams(4) p2tLabel(16) labelParams(4) bgColor(4)
+  // p2t(16) origin(4) uvec(4) vvec(4) params(4) size(4) | p2tFg(16) fgParams(4) p2tLabel(16) labelParams(4)
+  // | p2tSegA(16) p2tSegB(16) segParams(4) mode(4) | bgColor(4) slab(4) nrm(4) -- 128 floats; every mat4 lands on a
+  // 16-byte boundary. Albula's slots first (76..115), Steve's after them (116..127), merge of 2026-11-10.
+  private u = new Float32Array(128);
   private bind?: GPUBindGroup;
   // Adaptive downsample (moving frames): render the reslice into a low-res target, then bilinear-blit
   // it up to the view — the 2D analogue of SceneRenderer.renderUpscaled. Lets a slice cell degrade
@@ -327,6 +423,13 @@ export class SliceRenderer {
   private overlay?: GPUTexture;
   private labels?: GPUTexture;
   private palette?: GPUTexture;
+  private labelsB?: GPUTexture;
+  private paletteB?: GPUTexture;
+  // Each overlay's own RAS->texture map, or undefined to borrow the background volume's. A
+  // segmentation of the whole study shares the background's geometry and can borrow it; one that
+  // covers a sub-volume cannot.
+  private segAp2t?: Mat4;
+  private segBp2t?: Mat4;
   private scalarTex?: GPUTexture;
   private fgTex?: GPUTexture;
   private lutTex?: GPUTexture;       // 256x2 rgba8: row 0 bg LUT, row 1 fg LUT
@@ -363,6 +466,14 @@ export class SliceRenderer {
       layout: "auto",
       vertex: { module: m, entryPoint: "vs_main" },
       fragment: { module: m, entryPoint: "fs_main", targets: [{ format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+    });
+    // The overlay-only pipeline: same shader in mode.x = 1, blended over what the frame pass drew.
+    // Premultiplied over, so a segment at 50% fill leaves half of the CT beneath it, as in the frame.
+    this.overlayPipeline = this.dev.createRenderPipeline({
+      layout: "auto",
+      vertex: { module: m, entryPoint: "vs_main" },
+      fragment: { module: m, entryPoint: "fs_main", targets: [{ format, blend: { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } } }] },
       primitive: { topology: "triangle-list", cullMode: "none" },
     });
     this.sampler = this.dev.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge", addressModeW: "clamp-to-edge" });
@@ -418,26 +529,40 @@ export class SliceRenderer {
   /** Colour LUTs over the W/L ramp for the background (row 0) and foreground (row 1): 256 rgba8 entries
    *  each, or null for the grayscale ramp. */
   setLayerLUTs(bg: Uint8Array | null, fg: Uint8Array | null) {
-    if (!bg && !fg) { this.lutTex = undefined; this.u[35] = 0; this.u[58] = 0; if (this.scalarTex) this.rebind(); return; }
+    if (!bg && !fg) { this.lutTex = undefined; this.u[35] = 0; this.u[74] = 0; if (this.scalarTex) this.rebind(); return; }
     if (!this.lutTex) this.lutTex = this.dev.createTexture({ size: [256, 2], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     const gray = new Uint8Array(256 * 4); for (let i = 0; i < 256; i++) { gray[i * 4] = gray[i * 4 + 1] = gray[i * 4 + 2] = i; gray[i * 4 + 3] = 255; }
     this.dev.queue.writeTexture({ texture: this.lutTex, origin: [0, 0] }, bg ?? gray, { bytesPerRow: 256 * 4 }, [256, 1]);
     this.dev.queue.writeTexture({ texture: this.lutTex, origin: [0, 1] }, fg ?? gray, { bytesPerRow: 256 * 4 }, [256, 1]);
     // labelParams.z is the foreground-LUT flag, at u[74]:
     //   p2t 0..15, origin 16..19, uvec 20..23, vvec 24..27, params 28..31, size 32..35,
-    //   p2tFg 36..51, fgParams 52..55, p2tLabel 56..71, labelParams 72..75, bgColor 76..79.
+    //   p2tFg 36..51, fgParams 52..55, p2tLabel 56..71, labelParams 72..75, p2tSegA 76..91,
+    //   p2tSegB 92..107, segParams 108..111, mode 112..115, bgColor 116..119, slab 120..123, nrm 124..127.
     // This used to write u[58], which lands inside p2tLabel, so the flag stayed 0 and every
     // foreground layer rendered in GREYSCALE instead of through its LUT — PET/CT fusion came out
     // as a washed-out background image rather than hot metal.
     this.u[35] = bg ? 1 : 0; this.u[74] = fg ? 1 : 0;
     if (this.scalarTex) this.rebind();
   }
+  /** A COLOR BACKGROUND (fields.ts ImageFieldOpts.rgb24): its texture's red, green and blue are drawn as they are,
+   *  not windowed. Call after setLayerLUTs, which it overrides for the background; false leaves that as it was. */
+  setBackgroundRGB(on: boolean) {
+    if (!on) return;
+    this.u[35] = 2;
+    if (this.scalarTex) this.rebind();
+  }
+  /** A COLOR FOREGROUND, as setBackgroundRGB for the background. Call after setLayerLUTs. */
+  setForegroundRGB(on: boolean) {
+    if (!on) return;
+    this.u[74] = 2;
+    if (this.scalarTex) this.rebind();
+  }
   /** Label layer: a label volume (integer values in a float texture) coloured through a colour table
    *  (rgba8 entries, index = label value), blended at `opacity`. Pass null to remove. */
   setLabelLayer(tex: GPUTexture | null, p2t: Mat4 | null, table: Uint8Array | null, opacity: number) {
     this.labelVolTex = tex ?? undefined;
-    // p2tLabel is u[56..71] (see the offset map in setLayerLUTs). This used to write at 60, which
-    // shifted the whole matrix by one vec4 and put labelParams into what is now bgColor.
+    // p2tLabel is u[56..71] (see the offset map in setLayerLUTs). This used to write at 60 on Steve's line, which
+    // shifted the whole matrix by one vec4 and put labelParams into the next slot.
     if (p2t) this.u.set(p2t, 56);
     const n = table ? table.length / 4 : 0;
     if (table && n > 0) {
@@ -503,6 +628,14 @@ export class SliceRenderer {
   setVolume(p2t: Mat4, rasLo: Vec3, rasHi: Vec3) {
     this.p2t = p2t; this.rasLo = rasLo; this.rasHi = rasHi;
     this.u.set(p2t, 0);
+    this.writeSegMats();
+  }
+
+  /** Publish both overlay matrices, falling back to the background volume's for an overlay that
+   *  did not bring one. Re-run whenever either side changes, so a borrowed matrix stays current. */
+  private writeSegMats() {
+    this.u.set(this.segAp2t ?? this.p2t, 76);
+    this.u.set(this.segBp2t ?? this.p2t, 92);
   }
 
   /** Set the grayscale scalar (r32float 3d) and, optionally, a colored overlay
@@ -517,21 +650,39 @@ export class SliceRenderer {
   /** Colour the overlay from a u8 label volume + the 256x2 palette (row 1 = colour/opacity),
    *  instead of a pre-coloured rgba volume. Same geometry requirement as setTextures. Pass
    *  nulls to go back to the rgba overlay. */
-  setLabelOverlay(labels: GPUTexture | null, palette: GPUTexture | null, layers = 1) {
+  setLabelOverlay(labels: GPUTexture | null, palette: GPUTexture | null, p2tOrLayers?: Mat4 | number | null, layers = 1) {
+    // Two callers, two forms: Albula's passes the overlay's own patient-to-texture matrix (a segmentation on another grid),
+    // Steve's demos the number of label layers (DICOM SEG segments that overlap, stacked along z).
+    if (typeof p2tOrLayers === "number") { layers = p2tOrLayers; p2tOrLayers = undefined; }
     this.labels = labels ?? undefined;
     this.palette = palette ?? undefined;
+    this.segAp2t = p2tOrLayers ?? undefined;
     // size.z = the number of label LAYERS (0 = the pre-coloured rgba overlay). A label texture
     // with more than one layer is nz * layers deep: overlapping segments live in separate
     // layers and the shader composites them.
     this.u[34] = labels && palette ? Math.max(1, layers) : 0;
+    this.writeSegMats();
+    if (this.scalarTex) this.rebind();
+  }
+
+  /** A SECOND label overlay, drawn over the first with its own geometry and its own fill/outline
+   *  opacities. Two segmentations of one study -- a general network and a specialized one -- are
+   *  read against each other, and toggling between them is not reading them against each other.
+   *  Pass nulls to clear. Label form only: the rgba overlay was always a single binding. */
+  setLabelOverlayB(labels: GPUTexture | null, palette: GPUTexture | null, p2t?: Mat4 | null, fill = 0.5, outline = 1.0) {
+    this.labelsB = labels ?? undefined;
+    this.paletteB = palette ?? undefined;
+    this.segBp2t = p2t ?? undefined;
+    this.u[108] = labels && palette ? 1 : 0;    // segParams.x = second overlay present
+    this.u[109] = fill;
+    this.u[110] = outline;
+    this.writeSegMats();
     if (this.scalarTex) this.rebind();
   }
 
   private rebind() {
     if (!this.scalarTex) return;
-    this.bind = this.dev.createBindGroup({
-      layout: this.pipeline.getBindGroupLayout(0),
-      entries: [
+    const entries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: this.ubuf } },
         { binding: 1, resource: this.sampler },
         { binding: 2, resource: this.scalarTex.createView() },
@@ -543,11 +694,15 @@ export class SliceRenderer {
         { binding: 8, resource: (this.lutTex ?? this.noLut()).createView() },
         { binding: 9, resource: (this.labelVolTex ?? this.noScalar()).createView() },
         { binding: 10, resource: (this.labelLutTex ?? this.noPalette()).createView() },
-      ],
-    });
+        { binding: 11, resource: (this.labelsB ?? this.noLabels()).createView() },
+        { binding: 12, resource: (this.paletteB ?? this.noPalette()).createView() },
+      ];
+    this.bind = this.dev.createBindGroup({ layout: this.pipeline.getBindGroupLayout(0), entries });
+    this.overlayBind = this.dev.createBindGroup({ layout: this.overlayPipeline.getBindGroupLayout(0), entries });
   }
 
   // Uniform float layout: p2t[0..15] origin[16..19] uvec[20..23] vvec[24..27] params[28..31] size[32..35]
+  //   p2tFg[36..51] fgParams[52..55] p2tLabel[56..71] labelParams[72..75] p2tSegA[76..91] p2tSegB[92..107] segParams[108..111]
   /** Select the anatomical plane and scrub position (0..1 along the plane normal, RAS bbox). */
   setPlane(orient: Orientation, offset01: number) {
     this.orient = orient;
@@ -556,7 +711,7 @@ export class SliceRenderer {
   setWindowLevel(win: number, lev: number) { this.u[28] = win; this.u[29] = lev; }
   /** Colour shown outside the volume (the isotropic-mm letterbox). Default black. Set it to white
    *  for a standalone PET panel, which is read as inverted grey on white. */
-  setBackground(r: number, g: number, b: number) { this.u[76] = r; this.u[77] = g; this.u[78] = b; this.u[79] = 1; }
+  setBackground(r: number, g: number, b: number) { this.u[116] = r; this.u[117] = g; this.u[118] = b; this.u[119] = 1; }
 
   /** Thick-slab compositing through the background volume.
    *
@@ -569,11 +724,11 @@ export class SliceRenderer {
     const code = (x: SlabMode) => (t <= 0 || x === "single" ? 0 : x === "max" ? 1 : x === "mean" ? 2 : 3);
     const m = code(mode);
     const n = m === 0 ? 1 : Math.max(2, Math.min(512, steps ?? Math.ceil(t * 2) + 1));
-    this.u[80] = t; this.u[81] = m; this.u[82] = n; this.u[83] = code(fgMode);
+    this.u[120] = t; this.u[121] = m; this.u[122] = n; this.u[123] = code(fgMode);
   }
 
   /** Current slab thickness in mm (0 = single slice). */
-  slabThicknessMm(): number { return this.u[81] > 0 ? this.u[80] : 0; }
+  slabThicknessMm(): number { return this.u[121] > 0 ? this.u[120] : 0; }
   /** Overlay FILL opacity (per-voxel coloured regions). 0 hides the fill. */
   setOverlayOpacity(o: number) { this.u[30] = o; }
   /** Overlay OUTLINE opacity (boundary line, composited over the fill). 0 hides the outline. */
@@ -775,8 +930,114 @@ export class SliceRenderer {
     // Aspect-correct so pixels are ISOTROPIC on a non-square viewport: the fitted span fills
     // the SMALLER dimension, the larger dimension shows more (letterbox). Pan/zoom fold in via
     // frameFor. Square viewports at zoom=1 with no pan reproduce the original fitted view exactly.
-    const { b, c, uS, vS } = this.frameFor(this.orient, this.offset01, w / h);
-    this.uSpanMm = uS; this.vSpanMm = vS; this.cX = c;
+    const f = this.frameFor(this.orient, this.offset01, w / h);
+    this.uSpanMm = f.uS; this.vSpanMm = f.vS; this.cX = f.c;
+    this.drawFrame(view, w, h, f, 0);
+  }
+
+  /**
+   * Allocate a texture that `renderPatientFrameInto` can draw into.
+   *
+   * THE CALLER DOES NOT CHOOSE THE FORMAT, because a caller that chooses it can choose wrong: the
+   * pipeline is built for one format, and an attachment in another fails validation and takes every
+   * view down ("color and depth targets from pass do not match pipeline"). That shipped once -- the
+   * app's cells use the canvas's preferred format, bgra8unorm-srgb on a Mac, and the call site had
+   * hardcoded rgba8unorm-srgb. A GPU test did not catch it, because the test picked both formats
+   * itself and they agreed with each other. So the choice is gone rather than documented.
+   */
+  makeSliceTarget(w: number, h: number): GPUTexture {
+    return this.dev.createTexture({
+      size: [w, h], format: this.format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+  }
+
+  /**
+   * The plane's frame in PATIENT space: the volume's own in-plane extent, centered on the scrubbed
+   * plane, with no pan and no zoom.
+   *
+   * This is the frame for the 3D slice quad, and it is deliberately NOT the 2D view's frame. The 2D
+   * view shows whatever the user zoomed to; the slice in 3D spans the volume. (Slicer keeps a second
+   * reslice/blend stack for its 3D slice model, but that began as a way to run the 3D texture at a
+   * lower resolution on the hardware of the time -- the reason here is only that the two have
+   * different extents.)
+   */
+  patientFrame(): { origin: Vec3; uvec: Vec3; vvec: Vec3 } {
+    const f = this.patientFrameFor(this.orient, this.offset01);
+    return {
+      origin: f.c,
+      uvec: [f.b.uDir[0] * f.uS, f.b.uDir[1] * f.uS, f.b.uDir[2] * f.uS],
+      vvec: [f.b.vDir[0] * f.vS, f.b.vDir[1] * f.vS, f.b.vDir[2] * f.vS],
+    };
+  }
+
+  private patientFrameFor(orient: Orientation, offset01: number): { b: PlaneBasis; c: Vec3; uS: number; vS: number } {
+    const b = this.basisOf(orient);
+    const eu = this.extentAlong(b.uDir), ev = this.extentAlong(b.vDir), en = this.extentAlong(b.nDir);
+    const c: Vec3 = [(this.rasLo[0] + this.rasHi[0]) / 2, (this.rasLo[1] + this.rasHi[1]) / 2, (this.rasLo[2] + this.rasHi[2]) / 2];
+    const want = en.lo + Math.max(0, Math.min(1, offset01)) * (en.hi - en.lo);
+    const have = dot3(c, b.nDir);
+    for (let i = 0; i < 3; i++) c[i] += b.nDir[i] * (want - have);
+    // Re-center in plane on the volume's own extent (frameFor centers on the bbox, which for an
+    // oblique basis is not the same point).
+    const cu = dot3(c, b.uDir), cv = dot3(c, b.vDir);
+    const midU = (eu.lo + eu.hi) / 2, midV = (ev.lo + ev.hi) / 2;
+    for (let i = 0; i < 3; i++) c[i] += b.uDir[i] * (midU - cu) + b.vDir[i] * (midV - cv);
+    return { b, c, uS: eu.hi - eu.lo, vS: ev.hi - ev.lo };
+  }
+
+  /**
+   * Render the composite for the 3D slice quad and return the frame it used.
+   *
+   * ONE call for the picture and its geometry, because they must agree: the quad derives its texture
+   * coordinates by projecting world positions onto this same frame, so a frame computed separately
+   * is a misregistration waiting to happen.
+   */
+  renderPatientFrameInto(view: GPUTextureView, w: number, h: number): { origin: Vec3; uvec: Vec3; vvec: Vec3 } {
+    const f = this.patientFrameFor(this.orient, this.offset01);
+    this.drawFrame(view, w, h, f, 1);
+    return {
+      origin: f.c,
+      uvec: [f.b.uDir[0] * f.uS, f.b.uDir[1] * f.uS, f.b.uDir[2] * f.uS],
+      vvec: [f.b.vDir[0] * f.vS, f.b.vDir[1] * f.vS, f.b.vDir[2] * f.vS],
+    };
+  }
+
+  /** The frame the last draw used, so an overlay-only pass draws exactly over it. */
+  private lastFrame?: { frame: { b: PlaneBasis; c: Vec3; uS: number; vS: number }; transparentOutside: number };
+
+  /**
+   * MORE THAN TWO SEGMENTATIONS: draw the overlays currently set as A and B again, over the frame
+   * the last renderToView / renderPatientFrameInto drew into `view`, and nothing else. The caller
+   * sets the next pair with setLabelOverlay / setLabelOverlayB, calls this, and repeats. Ron, with
+   * four MOOSE results on one CT and the slices showing two of them: "the segmentations are messed
+   * up." The frame pass draws the first two; every further pair is one more of these.
+   */
+  renderOverlayPassInto(view: GPUTextureView, w: number, h: number) {
+    if (!this.lastFrame || !this.bind) return;
+    const { b, c, uS, vS } = this.lastFrame.frame;
+    this.u.set(this.p2t, 0);
+    this.u[16] = c[0]; this.u[17] = c[1]; this.u[18] = c[2]; this.u[19] = 0;
+    this.u[20] = b.uDir[0] * uS; this.u[21] = b.uDir[1] * uS; this.u[22] = b.uDir[2] * uS; this.u[23] = this.outlineWidth;   // the same outline width as the first pass (the critic, finding 1)
+    this.u[24] = b.vDir[0] * vS; this.u[25] = b.vDir[1] * vS; this.u[26] = b.vDir[2] * vS; this.u[27] = 0;
+    this.u[32] = w; this.u[33] = h;
+    this.u[111] = this.lastFrame.transparentOutside;
+    this.u[112] = 1;                                                                           // mode.x = overlay only
+    this.dev.queue.writeBuffer(this.ubuf, 0, this.u);
+    this.u[112] = 0;
+    const enc = this.dev.createCommandEncoder();
+    const pass = enc.beginRenderPass({ ...this.clock?.writes(), colorAttachments: [{ view, loadOp: "load", storeOp: "store" }] });
+    pass.setPipeline(this.overlayPipeline);
+    // The bind group was made for the main pipeline's layout; both pipelines are `layout: "auto"`
+    // over the same shader, so a bind group for the overlay pipeline's layout is made from the same
+    // entries. rebind() keeps both current.
+    pass.setBindGroup(0, this.overlayBind ?? this.bind); pass.draw(3); pass.end();
+    this.dev.queue.submit([enc.finish()]);
+  }
+
+  private drawFrame(view: GPUTextureView, w: number, h: number, frame: { b: PlaneBasis; c: Vec3; uS: number; vS: number }, transparentOutside: number) {
+    this.lastFrame = { frame, transparentOutside };
+    const { b, c, uS, vS } = frame;
     this.u.set(this.p2t, 0);                                                                  // p2t   [0..15]
     this.u[16] = c[0]; this.u[17] = c[1]; this.u[18] = c[2]; this.u[19] = 0;                   // origin[16..19]
     this.u[20] = b.uDir[0] * uS; this.u[21] = b.uDir[1] * uS; this.u[22] = b.uDir[2] * uS;
@@ -784,10 +1045,11 @@ export class SliceRenderer {
     this.u[24] = b.vDir[0] * vS; this.u[25] = b.vDir[1] * vS; this.u[26] = b.vDir[2] * vS; this.u[27] = 0; // vvec [24..27]
     // params[28..30] set via setWindowLevel/setOverlayOpacity
     this.u[32] = w; this.u[33] = h;                                                            // size [32..35]
-    this.u[84] = b.nDir[0]; this.u[85] = b.nDir[1]; this.u[86] = b.nDir[2]; this.u[87] = 0;    // nrm  [84..87]
+    this.u[111] = transparentOutside;                                                          // segParams.w
+    this.u[124] = b.nDir[0]; this.u[125] = b.nDir[1]; this.u[126] = b.nDir[2]; this.u[127] = 0; // nrm  [124..127]
     this.dev.queue.writeBuffer(this.ubuf, 0, this.u);
     const enc = this.dev.createCommandEncoder();
-    const pass = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+    const pass = enc.beginRenderPass({ ...this.clock?.writes(), colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 - transparentOutside } }] });
     pass.setPipeline(this.pipeline); pass.setBindGroup(0, this.bind!); pass.draw(3); pass.end();
     this.dev.queue.submit([enc.finish()]);
   }
@@ -843,9 +1105,12 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     // from the low-res aspect, which matches (aspect is rw/rh ≈ vw/vh), so no correction is needed.
   }
 
-  async renderToRGBA(w: number, h: number): Promise<Uint8Array> {
+  /** `after`: more drawing into the same target before it is read (the app's further overlay passes). */
+  async renderToRGBA(w: number, h: number, after?: (view: GPUTextureView) => void): Promise<Uint8Array> {
     const target = this.dev.createTexture({ size: [w, h], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-    this.drawInto(target.createView(), w, h);
+    const tv = target.createView();
+    this.drawInto(tv, w, h);
+    after?.(tv);
     const bpr = Math.ceil((w * 4) / 256) * 256;
     const buf = this.dev.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const enc = this.dev.createCommandEncoder();

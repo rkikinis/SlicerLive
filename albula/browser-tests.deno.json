@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "lib": ["deno.ns", "dom", "dom.iterable", "esnext", "deno.webgpu"] },
+  "lock": false
+}

@@ -442,8 +442,13 @@ export class JfaSdfBaker {
    *  Voronoi/SDF (fixes the small JFA mistakes near close/overlapping segments) and a colour-seam blur
    *  so neighbouring-label boundaries are smooth, not a voxel staircase. The attr blur stays at the
    *  caller's σ — it is the geometry, not a quality knob. Higher quality lives in the resident
-   *  texture, so camera renders stay cheap. */
-  refine() { this.sweep([2, 1], this.smoothSigma, this.seamSigma()); }
+   *  texture, so camera renders stay cheap.
+   *
+   *  `colorSigma` (Albula) is separable from the geometry on purpose: right for a handful of large segments, too much
+   *  for a parcellation where a hundred parcels all border each other -- Ron, on the FreeSurfer surface: "A little too
+   *  washed together, but that is the direction I wanted to go." The default is Steve's seamSigma() (2026-10-28: capped
+   *  at 0.4 voxels); Albula's FreeSurfer path passes its own value. */
+  refine(colorSigma = this.seamSigma()) { this.sweep([2, 1], this.smoothSigma, colorSigma); }
 
   /** REGION-LIMITED refine: re-flood ONLY `regionIjk` (padded-grid coords) after a labelmap edit
    *  confined to it — a per-vertebra visibility flip re-bakes a few % of the grid instead of the
