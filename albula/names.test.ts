@@ -28,6 +28,10 @@ const FORBIDDEN: [RegExp, string][] = [
   [/(from|import\()\s*["']albula(\/[^"']*)?["']/, "the bare name for version 1's add-on interface"],
 ];
 
+/** A page on GitHub (a repository, a branch of it) is not a folder on this computer: taken out of a line before it is searched
+ *  (2026-12-22, the links to Albula's own published branches). Everything else on the line is still searched. */
+const withoutGithub = (line: string) => line.replace(/https:\/\/github\.com\/[\w.-]+(\/[\w.-]+)*/g, "");
+
 const COPIED = new Set(["steve", "vendor"]);
 
 async function files(): Promise<string[]> {
@@ -52,14 +56,14 @@ Deno.test("names: no file in albula/ names another app's folder, an installed ap
     for (const [re, what] of FORBIDDEN) if (re.test(rel)) found.push(`${rel}: its file name names ${what}`);
     const lines = (await Deno.readTextFile(f)).split("\n");
     lines.forEach((line, i) => {
-      for (const [re, what] of FORBIDDEN) if (re.test(line)) found.push(`${rel}:${i + 1} names ${what}: ${line.trim()}`);
+      for (const [re, what] of FORBIDDEN) if (re.test(withoutGithub(line))) found.push(`${rel}:${i + 1} names ${what}: ${line.trim()}`);
     });
   }
   assertEquals(found, []);
 });
 
 Deno.test("names: the patterns catch what they are for, and pass ordinary code", () => {
-  const caught = (line: string) => FORBIDDEN.filter(([re]) => re.test(line)).map(([, what]) => what);
+  const caught = (line: string) => FORBIDDEN.filter(([re]) => re.test(withoutGithub(line))).map(([, what]) => what);
   for (const line of [
     `const p = "~/.config/${OTHER_APP}/settings.ini";`,
     `const a = "${["/Appli", "cations"].join("")}/Something${".a" + "pp"}";`,
@@ -72,6 +76,8 @@ Deno.test("names: the patterns catch what they are for, and pass ordinary code",
     `import { x } from "${"albula"}/testing";`,
     `const db = Deno.env.get("${OTHER_APP.toUpperCase()}_DB");`,
     `const f = home + "/.config/${OTHER_APP}";`,
+    `see https://github.com/someone/${OTHER_APP}/tree/x-${"v"}2 and "~/Databases-${"v"}2/x"`,
+    `https://example.org/Databases-${"v"}2/x`,
   ]) assert(caught(line).length > 0, `not caught: ${line}`);
   for (const line of [
     `for (const v0 of slot.segs.values()) {}`,

@@ -1,5 +1,9 @@
 # slicerlive 🧬
 
+> **This branch is version 2 of Albula**, Ron Kikinis's viewer built on SlicerLive: see [albula/README.md](albula/README.md).
+> **Version 1 is over there:** the branch [`albula`](https://github.com/rkikinis/SlicerLive/tree/albula).
+> What follows is SlicerLive's own README.
+
 ⚠️ **EXPERIMENTAL & AI-ASSISTED** — This is an early-stage research project deliberately written with AI-assisted coding. Expect rapid change, incomplete features, and rough edges. Use at your own risk in production.
 
 **Live 3D Slicer scenes on the web** — open a URL and a Slicer scene renders interactively in your browser on your own GPU, with no Slicer install and no server for the common case. The same TypeScript/WebGPU renderer also runs headless under Deno, so scenes too big for the browser can render on a remote GPU and stream to thin clients. Gateway eventually at **live.slicer.org**.

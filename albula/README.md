@@ -1,5 +1,8 @@
 # Albula
 
+> **This is version 2 of Albula**, rebuilt around a smaller core. How to build and start it: [rkikinis/SlicerAlbula](https://github.com/rkikinis/SlicerAlbula).
+> **Version 1 is over there:** the branch [`albula`](https://github.com/rkikinis/SlicerLive/tree/albula) of this repository.
+
 A viewer for medical images that runs on the reader's own computer: scans, segmentations and scenes, in slices and in 3D, for the
 clinician and the clinical researcher. By Ron Kikinis, built on [SlicerLive](https://github.com/pieper/SlicerLive) (Steve Pieper), 3D Slicer
 and [haversack](https://github.com/mhalle/haversack) (Michael Halle). Written with AI assistance (Claude), under human direction.
@@ -15,11 +18,11 @@ The program's own code, as a snapshot of the line it is developed on:
   `segmentations/`, `ai-segmentations/`, `sequences/`. `io/` reads and writes DICOM. Four of them have their manual page beside them (`manual.md`).
 - `steve/`: files of SlicerLive copied unchanged. `vendor/`: other people's programs, each with its license beside it.
 
-The folders outside `albula/` are SlicerLive's, and an earlier state of Albula on them.
+The folders outside `albula/` are SlicerLive's, and parts of version 1 on them.
 
-## Not here yet
+## Building it
 
-**Albula cannot be built from this branch alone.** The build, which also installs haversack and runs the tests, is kept elsewhere for now. The
-tests that read scans need databases that are not included. No scans are in this repository.
+The build, which also installs haversack and runs the tests, is in [rkikinis/SlicerAlbula](https://github.com/rkikinis/SlicerAlbula), with the steps. The tests
+that read scans need databases that are not included. No scans are in this repository.
 
 License: Apache 2.0 (`LICENSE`); third-party files carry their own.

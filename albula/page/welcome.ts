@@ -24,8 +24,7 @@
 //     "The keyboard shortcuts, as in 3D Slicer". Version 2 has Command-A today (under "Albula") and Command-O (under Load /
 //     Save, with its drop and double-click); save and close come with scenes (step 5), Settings' key later, and join the
 //     window when they come. 420 pixels high: it holds more lines.
-//   - "For developers": version 2 is not published yet; the words say what the published copies are (version 1) and the
-//     application's link goes to the repository (tracking list).
+//   - "For developers": the application's link goes to version 2's branch (published since 2026-12-22).
 
 import type { AppShell } from "../core/frame/frame.ts";
 import { openFloatingWindow } from "../core/frame/floating-window.ts";
@@ -163,9 +162,9 @@ export function registerWelcome(shell: AppShell, keys: Keys): { refresh(): void 
           <p>Albula is built on Steve Pieper's SlicerLive: the scene and its views come from there, and
           everything is drawn with WebGPU on this computer's graphics card. Its server is written for
           Deno. The source is on GitHub: <a href="https://github.com/rkikinis/SlicerAlbula">rkikinis/SlicerAlbula</a>
-          (the workspace), the <i>albula</i> branch of <a href="https://github.com/rkikinis/SlicerLive">rkikinis/SlicerLive</a>
-          (the application), and <a href="https://github.com/rkikinis/albula-diffusion">rkikinis/albula-diffusion</a>
-          (the diffusion extension). What is published there is an earlier Albula; this one is not published yet.</p>
+          (how to build it, and its design rules), the <i>albula-v2</i> branch of
+          <a href="https://github.com/rkikinis/SlicerLive/tree/albula-v2">rkikinis/SlicerLive</a> (the application), and <a href="https://github.com/rkikinis/albula-diffusion">rkikinis/albula-diffusion</a>
+          (the diffusion extension, not in this Albula yet). They are brought up to date from time to time.</p>
         </details>`);
       // (Its links leave the app through the frame's one listener on the module column, core/frame/frame.ts.)
       el.querySelector('[data-act="welcome-load"]')?.addEventListener("click", () => void shell.showPanel("add-data"));
